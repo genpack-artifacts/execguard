@@ -1,0 +1,12 @@
+{
+    profile: "paravirt",
+    packages: [
+        "dev-util/bpftool",
+    ],
+    use: {
+        "sys-apps/genpack-init": "exec-guard",
+    },
+    // ローカルoverlayのgenpack-initを開発中。-rNを上げても古いビルドが
+    // バイナリキャッシュから再利用されないよう binpkg キャッシュから除外する。
+    binpkg_excludes: ["sys-apps/genpack-init"],
+}

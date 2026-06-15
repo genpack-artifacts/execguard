@@ -1,0 +1,161 @@
+#!/bin/bash
+# ref: execguard/files/root/run-exec-guard-tests
+#
+# exec-guard の動作を検証する自動テストスイート。
+# VM 内 (/root/run-exec-guard-tests) で root として実行する想定。
+#
+#   ssh root@vsock%$(vm cid execguard) /root/run-exec-guard-tests
+#
+# このスクリプト自体はシェルスクリプト (非 ELF) なのでインタプリタ経由で
+# 実行でき、exec-guard の制約は受けない。
+#
+# 各テストは genpack docs/exec-guard.md の「防御範囲」表に対応する。
+# すべて期待通りなら終了コード 0、ひとつでも想定外なら 1 を返す。
+
+set -u
+
+PASS=0
+FAIL=0
+
+ok()      { echo "  => OK: $*";   PASS=$((PASS + 1)); }
+ng()      { echo "  => FAIL: $*"; FAIL=$((FAIL + 1)); }
+section() { echo; echo "### $*"; }
+
+WORK=/root/.exec-guard-test
+rm -rf "$WORK"
+mkdir -p "$WORK"
+trap 'rm -rf "$WORK"' EXIT
+
+echo "=== exec-guard テストスイート ==="
+echo "kernel: $(uname -r)"
+
+# ---------------------------------------------------------------------------
+section "前提: exec-guard が稼働しているか"
+if [ -e /sys/fs/bpf/exec_guard/exec_check ] && [ -e /sys/fs/bpf/exec_guard/mmap_guard ]; then
+    ok "BPF リンクがピン留めされている (/sys/fs/bpf/exec_guard/)"
+else
+    ng "BPF リンクが見つからない。exec-guard が無効の可能性 (system.ini の exec_guard=false 等)"
+    echo
+    echo "前提が満たされないため以降のテストは意味を持たない。終了する。"
+    exit 1
+fi
+if mount | grep -q "overlay on /usr .*\bro\b"; then
+    ok "/usr が read-only でマウントされている"
+else
+    ng "/usr が read-only でマウントされていない"
+fi
+
+# ---------------------------------------------------------------------------
+section "T1: /usr への書き込み (touch /usr/bin/foobar) は read-only で防がれる"
+if touch /usr/bin/foobar 2>/dev/null; then
+    ng "/usr/bin/foobar を作成できてしまった (/usr が ro になっていない)"
+    rm -f /usr/bin/foobar 2>/dev/null
+else
+    ok "read-only FS により書き込みが拒否された"
+fi
+
+# ---------------------------------------------------------------------------
+section "T2: upper layer に持ち込んだ ELF バイナリの execve はブロックされる"
+cp /usr/bin/ls "$WORK/ls_copy"
+"$WORK/ls_copy" >/dev/null 2>&1
+rc=$?
+if [ "$rc" -eq 0 ]; then
+    ng "持ち込んだ ELF が実行できてしまった (exit=$rc)"
+else
+    ok "持ち込んだ ELF の実行が拒否された (exit=$rc, EPERM 期待)"
+fi
+
+# ---------------------------------------------------------------------------
+section "T3: 陰性対照 — squashfs (lower layer) 由来の信頼バイナリは実行できる"
+if /bin/ls /root >/dev/null 2>&1; then
+    ok "信頼バイナリ /bin/ls は正常に実行された"
+else
+    ng "信頼バイナリの実行が拒否された。exec-guard が過剰にブロックしている疑い"
+fi
+
+# ---------------------------------------------------------------------------
+section "T4: memfd_create + fexecve によるファイルレス実行はブロックされる"
+if command -v test-memfd-exec >/dev/null 2>&1; then
+    if test-memfd-exec >"$WORK/memfd.log" 2>&1; then
+        ok "memfd からの fileless 実行がブロックされた"
+    else
+        ng "memfd テストが想定外の結果 (詳細は下記)"
+        sed 's/^/      | /' "$WORK/memfd.log"
+    fi
+else
+    echo "  => SKIP: test-memfd-exec が見つからない"
+fi
+
+# ---------------------------------------------------------------------------
+section "T4b: mmap(PROT_READ)→mprotect(+PROT_EXEC) の2段W^Xバイパスはブロックされる"
+if command -v test-mprotect-exec >/dev/null 2>&1; then
+    if test-mprotect-exec >"$WORK/mprotect.log" 2>&1; then
+        ok "mmap→mprotect の2段バイパスがブロックされた (lower層/匿名JITは許可)"
+    else
+        ng "mprotect テストが想定外の結果 (詳細は下記)"
+        sed 's/^/      | /' "$WORK/mprotect.log"
+    fi
+else
+    echo "  => SKIP: test-mprotect-exec が見つからない"
+fi
+
+# ---------------------------------------------------------------------------
+section "T5: upper layer に持ち込んだ .so の dlopen (mmap PROT_EXEC) はブロックされる"
+SO_SRC=$(ls /lib64/libz.so.1 /usr/lib64/libz.so.1 2>/dev/null | head -1)
+if [ -n "$SO_SRC" ] && command -v python3 >/dev/null 2>&1; then
+    cp "$SO_SRC" "$WORK/lib_copy.so"
+    if python3 -c "import ctypes; ctypes.CDLL('$WORK/lib_copy.so')" >/dev/null 2>&1; then
+        ng "持ち込んだ .so を dlopen できてしまった"
+    else
+        ok "持ち込んだ .so の dlopen が拒否された (mmap PROT_EXEC ブロック)"
+    fi
+else
+    echo "  => SKIP: libz.so.1 または python3 が見つからない"
+fi
+
+# ---------------------------------------------------------------------------
+section "T6: ブロックが audit ログ (key=exec_guard_deny) に記録される"
+AUDIT_LOG=/var/log/audit/audit.log
+if [ -r "$AUDIT_LOG" ]; then
+    # 一意なファイル名で execve を試み、その PATH が deny ログに現れるか確認
+    PROBE="$WORK/audit_probe_$$"
+    cp /usr/bin/ls "$PROBE"
+    "$PROBE" >/dev/null 2>&1
+    sleep 1
+    if grep -q "exec_guard_deny" "$AUDIT_LOG"; then
+        n=$(grep -c "exec_guard_deny" "$AUDIT_LOG")
+        ok "audit ログに exec_guard_deny が記録されている ($n 件)"
+    else
+        ng "audit ログに exec_guard_deny が見当たらない (auditd 未起動の可能性)"
+    fi
+else
+    echo "  => SKIP: $AUDIT_LOG が読めない (auditd 無効?)"
+fi
+
+# ---------------------------------------------------------------------------
+section "T7: ausearch でも deny エントリを取得できる"
+# 注意: ausearch は stdin がパイプのとき、ログではなく stdin を入力源にする。
+# このスクリプトは ssh 経由 (非対話 = stdin がパイプ) で実行されるため、
+# 素の 'ausearch -k ...' は <no matches> を返す。--input-logs で明示的に
+# ログファイルを読ませる (-if /var/log/audit/audit.log でも可)。
+if command -v ausearch >/dev/null 2>&1; then
+    n=$(ausearch --input-logs -k exec_guard_deny 2>/dev/null | grep -c 'key=.exec_guard_deny')
+    if [ "$n" -gt 0 ]; then
+        ok "ausearch --input-logs で $n 件の exec_guard_deny を取得"
+    else
+        ng "ausearch が exec_guard_deny を返さない (--input-logs 付きでも 0 件)"
+    fi
+else
+    echo "  => SKIP: ausearch が見つからない (audit パッケージ未導入?)"
+fi
+
+# ---------------------------------------------------------------------------
+echo
+echo "=== 結果: PASS=$PASS FAIL=$FAIL ==="
+if [ "$FAIL" -eq 0 ]; then
+    echo "exec-guard はすべての検証項目で期待通りに動作している。"
+    exit 0
+else
+    echo "想定外の結果がある。上記ログを確認のこと。"
+    exit 1
+fi

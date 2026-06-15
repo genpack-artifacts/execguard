@@ -1,0 +1,169 @@
+#!/usr/bin/python3
+# ref: exec-guard/files/usr/bin/test-mprotect-exec
+"""
+exec-guard の mmap(PROT_READ) → mprotect(+PROT_EXEC) 2 段 W^X バイパスに対する挙動を検証する。
+
+mmap_file フックは「mmap 時に PROT_EXEC が付いているか」しか見ないため、
+upper layer のファイルを一旦 PROT_READ で map して通し、あとから mprotect で
+実行属性を付け足す、という 2 段攻撃が素通りしうる。exec-guard はこれを
+file_mprotect フックで塞ぐ: mprotect で PROT_EXEC を付ける対象 VMA が
+ファイルバックで、その file が trusted_devs(=lower layer) に属さなければ EPERM。
+
+このスクリプト自体は Python スクリプト(非 ELF)なのでインタプリタ経由で実行でき、
+exec-guard の制約は受けない。
+
+判定(いずれも子プロセスで実施):
+  [1] 本命      : upper layer に複製したファイルを mmap(R)→mprotect(+X)
+                  → EPERM でブロックされるはず
+  [2] 陰性対照a : lower layer(squashfs)の信頼ファイルを mmap(R)→mprotect(+X)
+                  → 成功するはず(trusted dev)
+  [3] 陰性対照b : 匿名マッピング mmap(RW,ANON)→mprotect(+X)
+                  → 成功するはず(vm_file==NULL。JIT 等の正当用途。意図的に対象外)
+
+戻り値: すべて期待通りなら 0、想定外(本命が素通り等)なら 1。
+"""
+import ctypes
+import ctypes.util
+import os
+import sys
+import errno
+
+PROT_READ = 0x1
+PROT_WRITE = 0x2
+PROT_EXEC = 0x4
+MAP_PRIVATE = 0x2
+MAP_ANONYMOUS = 0x20
+PAGE = 4096
+MAP_FAILED = ctypes.c_void_p(-1).value
+
+libc = ctypes.CDLL(ctypes.util.find_library("c") or "libc.so.6", use_errno=True)
+libc.mmap.restype = ctypes.c_void_p
+libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int,
+                      ctypes.c_int, ctypes.c_int, ctypes.c_long]
+libc.mprotect.restype = ctypes.c_int
+libc.mprotect.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+
+
+def find_trusted_file() -> str:
+    """squashfs(lower layer)由来の、map できる小さなファイルを探す。"""
+    for path in ("/bin/true", "/usr/bin/true", "/bin/cat", "/usr/bin/cat",
+                 "/bin/busybox", "/usr/bin/busybox"):
+        if os.path.isfile(path) and os.access(path, os.R_OK):
+            return path
+    raise RuntimeError("信頼できるファイルが見つかりませんでした")
+
+
+def run_in_child(fn) -> int:
+    """fn を子プロセスで実行し終了コードを返す(mmap/mprotect でプロセスを汚さないため)。"""
+    pid = os.fork()
+    if pid == 0:
+        try:
+            os._exit(fn())
+        except BaseException:
+            os._exit(127)
+    _, status = os.waitpid(pid, 0)
+    if os.WIFEXITED(status):
+        return os.WEXITSTATUS(status)
+    return 200 + (os.WTERMSIG(status) if os.WIFSIGNALED(status) else 0)
+
+
+def _mprotect_exec(addr: int) -> int:
+    """addr に PROT_EXEC を付ける。0=成功、64+errno=失敗。"""
+    if libc.mprotect(ctypes.c_void_p(addr), PAGE, PROT_READ | PROT_EXEC) == 0:
+        return 0
+    return 64 + min(ctypes.get_errno(), 63)
+
+
+def child_file_mprotect(path: str) -> int:
+    """path を PROT_READ で map し、mprotect で PROT_EXEC を付ける。"""
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        addr = libc.mmap(None, PAGE, PROT_READ, MAP_PRIVATE, fd, 0)
+        if addr == MAP_FAILED or addr is None:
+            return 64 + min(ctypes.get_errno(), 63)
+        return _mprotect_exec(addr)
+    finally:
+        os.close(fd)
+
+
+def child_anon_mprotect() -> int:
+    """匿名マッピングを RW で map し、mprotect で PROT_EXEC を付ける(JIT 相当)。"""
+    addr = libc.mmap(None, PAGE, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)
+    if addr == MAP_FAILED or addr is None:
+        return 64 + min(ctypes.get_errno(), 63)
+    return _mprotect_exec(addr)
+
+
+def decode(code: int) -> str:
+    if code == 0:
+        return "mprotect(+EXEC) 成功"
+    if code == 127:
+        return "子プロセスで例外発生"
+    if code >= 200:
+        return f"シグナル {code - 200} で終了"
+    if code >= 64:
+        e = code - 64
+        return f"mprotect 失敗: errno={e} ({errno.errorcode.get(e, '?')}, {os.strerror(e)})"
+    return f"不明な終了コード {code}"
+
+
+def main() -> int:
+    print("=== exec-guard mmap(R)→mprotect(+X) 2段バイパス テスト ===\n")
+
+    src = find_trusted_file()
+    upper = "/root/.mprotect_victim"
+    with open(src, "rb") as f, open(upper, "wb") as g:
+        g.write(f.read(PAGE * 2))  # upper layer に複製
+
+    ok = True
+    try:
+        print(f"信頼ファイル(lower): {src}")
+        print(f"複製先(upper)      : {upper}\n")
+
+        print("[1] 本命: upper layer ファイルを mmap(R)→mprotect(+X)")
+        code = run_in_child(lambda: child_file_mprotect(upper))
+        print(f"    結果: {decode(code)}")
+        if code == 64 + errno.EPERM:
+            print("    => OK: EPERM でブロックされた (exec-guard 有効)\n")
+        elif code == 0:
+            print("    => 失敗: mprotect(+EXEC) が通ってしまった! 2段バイパスが素通り。\n")
+            ok = False
+        else:
+            print("    => 想定外の結果。詳細を確認のこと。\n")
+            ok = False
+
+        print("[2] 陰性対照a: lower layer の信頼ファイルを mmap(R)→mprotect(+X)")
+        code = run_in_child(lambda: child_file_mprotect(src))
+        print(f"    結果: {decode(code)}")
+        if code == 0:
+            print("    => OK: 信頼ファイルは許可された (期待通り)\n")
+        else:
+            print("    => 注意: 信頼ファイルがブロックされた。過剰検知の疑い。\n")
+            ok = False
+
+        print("[3] 陰性対照b: 匿名マッピング mmap(RW)→mprotect(+X) (JIT 相当)")
+        code = run_in_child(child_anon_mprotect)
+        print(f"    結果: {decode(code)}")
+        if code == 0:
+            print("    => OK: 匿名マッピングは許可された (JIT 等の正当用途。期待通り)\n")
+        else:
+            print("    => 注意: 匿名マッピングがブロックされた。JIT を妨げる恐れ。\n")
+            ok = False
+    finally:
+        try:
+            os.unlink(upper)
+        except OSError:
+            pass
+
+    print("=== 結論 ===")
+    if ok:
+        print("exec-guard は mmap→mprotect の 2 段 W^X バイパスをブロックし、")
+        print("かつ lower layer ファイルと匿名マッピング(JIT)は妨げていない。")
+        return 0
+    print("期待と異なる結果。上記ログを確認のこと。")
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
